@@ -1,4 +1,4 @@
-const CARD_VERSION = "0.1.0";
+const CARD_VERSION = "0.2.0";
 const DOMAIN_LABELS = {
   light: "Lights", switch: "Switches", input_boolean: "Toggles",
   cover: "Covers", climate: "Climate", sensor: "Sensors",
@@ -97,22 +97,36 @@ class AutoHomeCard extends HTMLElement {
     const domain = entity.entity_id.split(".")[0];
     const state = this.getEntityState(entity.entity_id);
     if (!state) return "";
-    const controllable = ["light","switch","input_boolean","cover"].includes(domain);
-    const active = ["on","open","opening","playing","heat","cool"].includes(state.state);
-    const value = state.attributes?.unit_of_measurement
-      ? `${state.state} ${state.attributes.unit_of_measurement}` : state.state;
-    return `
-      <button class="entity ${active ? "active" : ""} ${controllable ? "clickable" : ""}"
-        data-entity="${entity.entity_id}" ${controllable ? "" : "disabled"}>
-        <span class="entity-icon">${ICONS[domain] || "•"}</span>
-        <span class="entity-copy">
-          <span class="entity-name">${this.escape(this.friendlyName(entity))}</span>
-          <span class="entity-state">${this.escape(value)}</span>
-        </span>
-        <span class="entity-status">${active ? "●" : "○"}</span>
-      </button>`;
+    const controllable = ["light","switch","input_boolean","cover","lock"].includes(domain);
+    const active = ["on","open","opening","playing","heat","cool","locked"].includes(state.state);
+    const value = state.attributes?.unit_of_measurement ? `${state.state} ${state.attributes.unit_of_measurement}` : state.state;
+    let controls = "";
+    if (domain === "light" && state.state === "on" && state.attributes?.brightness != null) {
+      const brightness = Math.round(state.attributes.brightness / 255 * 100);
+      controls = `<div class="quick-control"><span>Brightness</span><input type="range" min="1" max="100" value="${brightness}" data-brightness="${entity.entity_id}" aria-label="Brightness"></div>`;
+    } else if (domain === "climate" && state.attributes?.temperature != null) {
+      const temp = Number(state.attributes.temperature);
+      controls = `<div class="quick-control climate-control"><button data-action="climate-down" data-entity="${entity.entity_id}">−</button><strong>${temp}°</strong><button data-action="climate-up" data-entity="${entity.entity_id}">+</button></div>`;
+    }
+    return `<div class="entity-wrap"><button class="entity ${active ? "active" : ""} ${controllable ? "clickable" : ""}" data-action="toggle" data-entity="${entity.entity_id}" ${controllable ? "" : "disabled"}><span class="entity-icon">${ICONS[domain] || "•"}</span><span class="entity-copy"><span class="entity-name">${this.escape(this.friendlyName(entity))}</span><span class="entity-state">${this.escape(value)}</span></span><span class="entity-status">${active ? "●" : "○"}</span></button>${controls}</div>`;
   }
 
+  async performAction(entityId, action, value) {
+    const domain = entityId.split(".")[0];
+    try {
+      if (action === "brightness") await this._hass.callService("light", "turn_on", {entity_id: entityId, brightness_pct: Number(value)});
+      else if (action === "climate-up" || action === "climate-down") {
+        const current = Number(this.getEntityState(entityId)?.attributes?.temperature || 20);
+        await this._hass.callService("climate", "set_temperature", {entity_id: entityId, temperature: current + (action === "climate-up" ? 1 : -1)});
+      } else if (domain === "lock") {
+        const service = this.getEntityState(entityId)?.state === "locked" ? "unlock" : "lock";
+        await this._hass.callService("lock", service, {entity_id: entityId});
+      } else {
+        const entity = this._entities.find(e => e.entity_id === entityId);
+        if (entity) await this.toggle(entity);
+      }
+    } catch (err) { console.error("Auto Home action failed", err); }
+  }
   renderArea(area) {
     const entities = this.areaEntities(area.id);
     if (!entities.length) return "";
@@ -171,6 +185,7 @@ class AutoHomeCard extends HTMLElement {
         .entity:disabled{opacity:1;cursor:default}.entity-icon{width:34px;height:34px;flex:0 0 34px;border-radius:10px;background:#26374d;display:grid;place-items:center;font-size:19px;color:#9ebaff}
         .entity-copy{display:flex;flex-direction:column;min-width:0;gap:4px}.entity-name{font-size:12px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.entity-state{font-size:11px;color:#93a4ba;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
         .entity-status{margin-left:auto;color:#62738b;font-size:10px}.active .entity-status{color:#74a1ff}
+        .entity-wrap{min-width:0}.quick-control{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px 2px;color:#91a4bd;font-size:10px}.quick-control input{min-width:0;flex:1;accent-color:#6d91ff}.climate-control{justify-content:flex-end}.climate-control button{width:25px;height:24px;border:1px solid #35465f;border-radius:7px;background:#23344a;color:#eaf0ff;font-size:16px;cursor:pointer}.climate-control strong{color:#fff;font-size:12px;min-width:34px;text-align:center}
         .empty{padding:30px;text-align:center;color:#91a0b5;border:1px dashed #334155;border-radius:16px}
         .error{color:#ffb4b4;background:#3a2028;border:1px solid #71323e;padding:12px;border-radius:12px;margin-bottom:14px;font-size:13px}
         .footer{display:flex;justify-content:space-between;align-items:center;margin-top:18px;color:#64748b;font-size:10px}.refresh{background:#26374d;border:1px solid #3a4a61;color:#dbeafe;border-radius:9px;padding:7px 11px;cursor:pointer}
@@ -191,12 +206,8 @@ class AutoHomeCard extends HTMLElement {
           `<div class="rooms">${rooms}${unassignedHtml}</div>${!rooms && !unassignedHtml ? `<div class="empty">No entities found. Assign devices to Areas in Home Assistant, then refresh.</div>` : ""}`}
         <footer class="footer"><span>Auto Home · Premium Dark · v${CARD_VERSION}</span><button class="refresh" id="refresh">↻ Refresh</button></footer>
       </div>`;
-    this.shadowRoot.querySelectorAll("[data-entity]").forEach(button => {
-      button.addEventListener("click", () => {
-        const entity = this._entities.find(e => e.entity_id === button.dataset.entity);
-        if (entity) this.toggle(entity);
-      });
-    });
+    this.shadowRoot.querySelectorAll('[data-action]').forEach(button => button.addEventListener("click", () => this.performAction(button.dataset.entity, button.dataset.action)));
+    this.shadowRoot.querySelectorAll("[data-brightness]").forEach(input => input.addEventListener("change", () => this.performAction(input.dataset.brightness, "brightness", input.value)));
     this.shadowRoot.querySelector("#refresh")?.addEventListener("click", () => this.loadRegistry());
   }
 
